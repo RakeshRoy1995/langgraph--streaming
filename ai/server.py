@@ -1,11 +1,18 @@
+import json
+import os
 import uuid
 
+import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
-from fastapi import FastAPI  # noqa: E402
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage  # noqa: E402
+from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi.responses import StreamingResponse  # noqa: E402
+
+_PRODUCTS_API_URL = os.getenv("PRODUCTS_API_URL", "http://localhost:3000").rstrip("/")
+_APP_CODE = os.getenv("APP_CODE", "ilyn-bd-app")
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
 
 from graph import graph  # noqa: E402
@@ -35,6 +42,22 @@ class ChatResponse(BaseModel):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/products/{slug}")
+async def product_detail(slug: str):
+    """Proxy to the external products API, adding the required appcode header."""
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                f"{_PRODUCTS_API_URL}/products/{slug}",
+                headers={"appcode": _APP_CODE},
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if resp.status_code != 200:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
+    return resp.json()
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -79,6 +102,75 @@ async def chat(request: ChatRequest):
         reply=reply,
         tool_calls=tool_calls,
         products=products,
+    )
+
+
+def _sse(event: str, data) -> str:
+    """Format one Server-Sent Event."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/chat/stream")
+async def chat_stream(request: ChatRequest):
+    """Same as /chat, but streams the answer as Server-Sent Events.
+
+    Events, in order:
+      meta       {"thread_id"}            once, first
+      tool_call  {"name", "args"}         when the model decides to search
+      products   {"products": [...]}      full product rows from each search
+      token      {"text"}                 pieces of the reply, as the model writes them
+      done       {"reply"}                the full reply, last
+      error      {"message"}              if something fails (then the stream ends)
+    """
+    thread_id = request.thread_id or str(uuid.uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
+
+    async def events():
+        yield _sse("meta", {"thread_id": thread_id})
+        reply = ""
+        try:
+            # "messages" yields LLM tokens as they are generated;
+            # "updates" yields each node's finished output (tool calls, tool results).
+            async for mode, payload in graph.astream(
+                {"messages": [HumanMessage(request.message)]},
+                config=config,
+                stream_mode=["messages", "updates"],
+            ):
+                if mode == "messages":
+                    chunk, metadata = payload
+                    if (
+                        metadata.get("langgraph_node") == "agent"
+                        and isinstance(chunk, AIMessageChunk)
+                        and isinstance(chunk.content, str)
+                        and chunk.content
+                    ):
+                        reply += chunk.content
+                        yield _sse("token", {"text": chunk.content})
+
+                elif mode == "updates":
+                    for node, update in payload.items():
+                        for message in (update or {}).get("messages", []):
+                            if node == "agent" and isinstance(message, AIMessage):
+                                for call in message.tool_calls:
+                                    yield _sse("tool_call", {"name": call["name"], "args": call["args"]})
+                                    # Text streamed before a tool call is not the final answer.
+                                    reply = ""
+                            elif (
+                                node == "tools"
+                                and isinstance(message, ToolMessage)
+                                and isinstance(message.artifact, dict)
+                            ):
+                                yield _sse("products", {"products": message.artifact.get("results", [])})
+        except Exception as error:  # report to the client instead of cutting the stream silently
+            yield _sse("error", {"message": str(error)})
+            return
+
+        yield _sse("done", {"reply": reply})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
